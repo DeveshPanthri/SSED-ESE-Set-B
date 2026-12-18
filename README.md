@@ -217,3 +217,63 @@ Create one Grafana alert rule:
 5. HPA is not required in this Set B paper.
 6. Use the cluster's default StorageClass for PVC provisioning where available. If dynamic provisioning is unavailable, assess the PVC manifest and documented storage limitation fairly.
 7. Award marks for working, verifiable configurations rather than the mere presence of YAML files.
+
+
+---
+
+# Deployment & Monitoring Setup
+
+## Docker Hub Images
+- **Backend:** `2428cseaiml1299/food-ordering-backend:1.0.0` (`:latest`) — https://hub.docker.com/r/2428cseaiml1299/food-ordering-backend
+- **Frontend:** `2428cseaiml1299/food-ordering-frontend:1.0.0` (`:latest`) — https://hub.docker.com/r/2428cseaiml1299/food-ordering-frontend
+
+## Build, Push & Deploy Commands
+
+```bash
+# 1. Build and push multi-stage images
+docker build -t 2428cseaiml1299/food-ordering-backend:1.0.0 -t 2428cseaiml1299/food-ordering-backend:latest ./backend
+docker push 2428cseaiml1299/food-ordering-backend:1.0.0
+docker push 2428cseaiml1299/food-ordering-backend:latest
+
+docker build -t 2428cseaiml1299/food-ordering-frontend:1.0.0 -t 2428cseaiml1299/food-ordering-frontend:latest ./frontend
+docker push 2428cseaiml1299/food-ordering-frontend:1.0.0
+docker push 2428cseaiml1299/food-ordering-frontend:latest
+
+# 2. Deploy application to Kubernetes (food-ordering namespace)
+kubectl apply -f k8s/
+kubectl get pods,svc,pvc,ingress -n food-ordering
+
+# 3. Deploy Prometheus, Grafana & kube-state-metrics (monitoring namespace)
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo update
+helm upgrade --install monitoring prometheus-community/kube-prometheus-stack \
+  --namespace monitoring --create-namespace \
+  --set grafana.adminPassword=admin123 \
+  --set alertmanager.enabled=false \
+  --set nodeExporter.enabled=false \
+  --set prometheus.prometheusSpec.serviceMonitorSelectorNilUsesHelmValues=false \
+  --set prometheus.prometheusSpec.scrapeInterval=15s --wait
+
+kubectl apply -f prometheus/servicemonitor-backend.yaml
+
+# 4. Port-forward Prometheus & Grafana
+kubectl -n monitoring port-forward svc/monitoring-kube-prometheus-prometheus 9090:9090
+kubectl -n monitoring port-forward svc/monitoring-grafana 3000:80
+```
+
+## Application & Monitoring URLs
+- **Frontend UI (NodePort):** http://localhost:30080 (Ingress host: `food-ordering.local`)
+- **Menu API:** http://localhost:30080/api/menu
+- **Demo Orders API:** `POST http://localhost:30080/api/orders`
+- **Health Endpoint:** http://localhost:30080/actuator/health
+- **Prometheus Metrics Endpoint:** http://localhost:30080/actuator/prometheus
+- **Prometheus UI:** http://localhost:9090 (Target: `serviceMonitor/monitoring/food-ordering-backend/0` → `UP`)
+- **Grafana UI:** http://localhost:3000 (`admin` / `admin123`)
+  - Dashboard export: `grafana/food-ordering-dashboard.json` (**Food Ordering Application Performance**)
+  - Alert rule export: `grafana/latency-alert-rule.json` (**High 95th Percentile HTTP Latency (>1s for 2m)**, guarded with request rate `> 0.05 req/s` to avoid false alerts on zero traffic)
+
+## PromQL Queries & Interpretation
+1. **HTTP Request Rate:** `sum(rate(http_server_requests_seconds_count[5m]))` — total HTTP requests/sec handled by the Spring Boot backend over a 5-minute window.
+2. **95th Percentile HTTP Response Latency:** `histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket[5m])))` — P95 response latency in seconds computed from Micrometer HTTP histogram buckets.
+3. **HTTP 5xx Response Rate:** `sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m]))` — server error (5xx) responses/sec over the last 5 minutes.
+4. **Backend Pod Readiness:** `sum(kube_pod_status_ready{namespace="food-ordering", pod=~"backend-.*", condition="true"})` — count of Ready backend Pods reported by `kube-state-metrics`.
